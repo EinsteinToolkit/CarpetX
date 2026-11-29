@@ -738,7 +738,7 @@ GHExt::PatchData::LevelData::LevelData(const int patch, const int level,
     : patch(patch), level(level) {
   DECLARE_CCTK_PARAMETERS;
 
-  const int timereffact = use_subcycling_wip ? 2 : 1;
+  const int timereffact = use_subcycling ? 2 : 1;
   if (level == 0) {
     // We are creating the coarsest level
     is_subcycling_level = false; // unused
@@ -747,7 +747,7 @@ GHExt::PatchData::LevelData::LevelData(const int patch, const int level,
   } else {
     // We are creating a new refined level
     auto &coarseleveldata = ghext->patchdata.at(patch).leveldata.at(level - 1);
-    is_subcycling_level = use_subcycling_wip;
+    is_subcycling_level = use_subcycling;
     iteration = coarseleveldata.iteration;
     delta_iteration = coarseleveldata.delta_iteration / timereffact;
   }
@@ -1250,13 +1250,13 @@ void CactusAmrCore::MakeNewLevelFromCoarse(
 #pragma omp critical
     CCTK_VINFO("MakeNewLevelFromCoarse patch %d level %d", patch, level);
 
-  assert(!use_subcycling_wip);
+  assert(!use_subcycling);
   assert(level > 0);
 
   SetupLevel(level, ba, dm, []() { return "MakeNewLevelFromCoarse"; });
 
   // Prolongate
-  assert(!use_subcycling_wip);
+  assert(!use_subcycling);
   auto &patchdata = ghext->patchdata.at(patch);
   auto &leveldata = patchdata.leveldata.at(level);
   auto &coarseleveldata = patchdata.leveldata.at(level - 1);
@@ -1359,7 +1359,7 @@ void CactusAmrCore::RemakeLevel(const int level, const amrex::Real time,
                                              patch + 1);
 
   // Copy or prolongate
-  assert(!use_subcycling_wip);
+  assert(!use_subcycling);
 
   // Check old level
   const int num_groups = CCTK_NumGroups();

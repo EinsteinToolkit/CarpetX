@@ -1039,6 +1039,14 @@ int Initialise(tFleshConfig *config) {
     CCTK_ERROR("CarpetX currently requires Cactus::presync_mode = "
                "\"mixed-error\" or \"presync-only\"");
 
+  // Check settings that subcycling does not support
+  if (use_subcycling && restrict_during_sync)
+    CCTK_ERROR("CarpetX requires CarpetX::restrict_during_sync = \"no\" when "
+               "CarpetX::use_subcycling = \"yes\"");
+  if (use_subcycling && CCTK_EQUALS(presync_mode, "presync-only"))
+    CCTK_ERROR("CarpetX requires Cactus::presync_mode = \"mixed-error\" when "
+               "CarpetX::use_subcycling = \"yes\"");
+
   // Initialise iteration and time
   cctkGH->cctk_iteration = 0;
   cctkGH->cctk_time = *static_cast<const CCTK_REAL *>(
