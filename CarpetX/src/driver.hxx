@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <ostream>
 #include <type_traits>
 #include <vector>
@@ -57,6 +58,14 @@ enum class boundary_t {
   robin,
 };
 std::ostream &operator<<(std::ostream &os, const boundary_t boundary);
+
+// Runge-Kutta methods that can be used with subcycling in time. These
+// are the methods for which the refinement boundary can be
+// interpolated in time; see `subcycling.hxx`.
+enum class rk_method_t {
+  ssprk3,
+  rk4,
+};
 
 static_assert(AMREX_SPACEDIM == dim,
               "AMReX's AMREX_SPACEDIM must be the same as Cactus's cctk_dim");
@@ -418,6 +427,36 @@ struct GHExt {
         std::unique_ptr<amrex::FluxRegister> freg;
         // associated flux group indices
         std::array<int, dim> fluxes; // [dir]
+
+        // Subcycling in time: Data on the next coarser level, on the
+        // points from which the coarse-fine ghost zones of this level
+        // are prolongated. The time integrator stores there the state
+        // at the beginning of a time step of the coarser level and
+        // the right-hand sides of the Runge-Kutta stages of that
+        // step. While this level takes its smaller time steps, its
+        // coarse-fine ghost zones are interpolated in time from these
+        // data.
+        struct rk_bands_t {
+          rk_method_t method;
+          // iteration of the coarser level at the end of its time step
+          rat64 iteration;
+          amrex::MultiFab old;
+          std::vector<amrex::MultiFab> ks; // [stage]
+          int num_stored;                  // number of stages stored so far
+        };
+        std::unique_ptr<rk_bands_t> rk_bands;
+
+        // Subcycling in time: The Runge-Kutta stage (counted from 1)
+        // after which the time integrator has last updated the state
+        // on this level, or 0 at the beginning of a time step. While
+        // this is set, the next coarser level is at a different time,
+        // and SYNC fills the coarse-fine ghost zones of the state
+        // from `rk_bands`.
+        struct rk_fill_t {
+          rk_method_t method;
+          int stage;
+        };
+        std::optional<rk_fill_t> rk_fill;
 
         // CarpetX can allocate and free (temporary) multifabs that
         // are associated with a Cactus grid function group. These

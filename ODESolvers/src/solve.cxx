@@ -1,6 +1,7 @@
 // TODO: Don't include files from other thorns; create a proper interface
 #include "../../CarpetX/src/driver.hxx"
 #include "../../CarpetX/src/schedule.hxx"
+#include "../../CarpetX/src/subcycling.hxx"
 #include "../../CarpetX/src/timer.hxx"
 
 #include <cctk.h>
@@ -703,7 +704,8 @@ extern "C" void ODESolvers_Solve(CCTK_ARGUMENTS) {
   static CarpetX::Timer timer("ODESolvers::Solve");
   CarpetX::Interval interval(timer);
 
-  const CCTK_REAL dt = cctk_delta_time;
+  // With subcycling, this is the step size of the current level
+  const CCTK_REAL dt = CCTK_DELTA_TIME;
   const int tl = 0;
 
   static CarpetX::Timer timer_setup("ODESolvers::Solve::setup");
@@ -747,6 +749,11 @@ extern "C" void ODESolvers_Solve(CCTK_ARGUMENTS) {
   if (nvars == 0)
     CCTK_VWARN(CCTK_WARN_ALERT, "Integrating %d variables", nvars);
 
+  // The state vector groups and their right-hand sides, in the same
+  // order
+  const std::vector<int> paired_var_groups = var_groups;
+  const std::vector<int> paired_rhs_groups = rhs_groups;
+
   {
     std::sort(var_groups.begin(), var_groups.end());
     const auto last = std::unique(var_groups.begin(), var_groups.end());
@@ -775,6 +782,32 @@ extern "C" void ODESolvers_Solve(CCTK_ARGUMENTS) {
     assert(std::find(var_groups.begin(), var_groups.end(), gi) ==
            var_groups.end());
 
+  // Subcycling in time: Each level takes its own time steps. While a
+  // level takes a step, CarpetX fills its refinement boundary from
+  // the Runge-Kutta stages of the next coarser level's step, which we
+  // store for it. This is possible only for some methods.
+  std::optional<CarpetX::rk_method_t> rk_method;
+  const int level = CarpetX::active_levels->min_level;
+  if (use_subcycling && !CCTK_EQUALS(method, "constant")) {
+    if (CCTK_EQUALS(method, "SSPRK3"))
+      rk_method = CarpetX::rk_method_t::ssprk3;
+    else if (CCTK_EQUALS(method, "RK4"))
+      rk_method = CarpetX::rk_method_t::rk4;
+    else
+      CCTK_VERROR("ODESolvers::method = \"%s\" cannot be used with "
+                  "CarpetX::use_subcycling = \"yes\". The supported methods "
+                  "are \"SSPRK3\" and \"RK4\".",
+                  method);
+    assert(CarpetX::active_levels->max_level == level + 1);
+    for (const auto *const groupdata : var.groupdatas)
+      if (groupdata->mfab.size() != 1)
+        CCTK_VERROR("Subcycling requires that state vector groups have a "
+                    "single time level, but group %s has %d time levels",
+                    CCTK_FullGroupName(groupdata->groupindex),
+                    int(groupdata->mfab.size()));
+    CarpetX::StoreRKOldState(level, paired_var_groups, *rk_method);
+  }
+
   interval_setup.reset();
 
   {
@@ -800,6 +833,8 @@ extern "C" void ODESolvers_Solve(CCTK_ARGUMENTS) {
     CallScheduleGroup(cctkGH, "ODESolvers_RHS");
     rhs.check_valid(CarpetX::make_valid_int(),
                     "ODESolvers after calling ODESolvers_RHS");
+    if (rk_method)
+      CarpetX::StoreRKStage(level, paired_var_groups, paired_rhs_groups, n);
   };
   // t = t_0 + c
   // var = a_0 * var + \Sum_i a_i * var_i
@@ -812,6 +847,8 @@ extern "C" void ODESolvers_Solve(CCTK_ARGUMENTS) {
       var.check_valid(CarpetX::make_valid_int(),
                       "ODESolvers after defining new state vector");
       mark_invalid(dep_groups);
+      if (rk_method)
+        CarpetX::SetRKStage(level, paired_var_groups, *rk_method, n);
     }
     {
       CarpetX::Interval interval_poststep(timer_poststep);

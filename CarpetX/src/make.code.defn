@@ -58,6 +58,7 @@ SRCS =							\
 	prolongate_3d_rf2_impl_poly_eno3lfb.cxx		\
 	reduction.cxx					\
 	schedule.cxx					\
+	subcycling.cxx					\
 	task_manager.cxx				\
 	timer.cxx					\
 	valid.cxx

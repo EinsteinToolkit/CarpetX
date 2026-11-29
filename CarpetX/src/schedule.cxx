@@ -1,8 +1,9 @@
+#include "schedule.hxx"
 #include "driver.hxx"
 #include "fillpatch.hxx"
 #include "io.hxx"
 #include "loop.hxx"
-#include "schedule.hxx"
+#include "subcycling.hxx"
 #include "task_manager.hxx"
 #include "timer.hxx"
 #include "valid.hxx"
@@ -494,6 +495,7 @@ void update_cctkGH(cGH *const cctkGH, const cGH *const sourceGH) {
   cctkGH->cctk_iteration = sourceGH->cctk_iteration;
   cctkGH->cctk_time = sourceGH->cctk_time;
   cctkGH->cctk_delta_time = sourceGH->cctk_delta_time;
+  cctkGH->cctk_timefac = sourceGH->cctk_timefac;
   // for (int d = 0; d < dim; ++d)
   //   cctkGH->cctk_origin_space[d] = sourceGH->cctk_origin_space[d];
   // for (int d = 0; d < dim; ++d)
@@ -1023,6 +1025,82 @@ std::vector<clause_t> decode_clauses(const cFunctionData *restrict attribute,
   return result;
 }
 
+namespace {
+
+// Find the data of a level. Its iteration is the same on all patches.
+const GHExt::PatchData::LevelData &find_leveldata(const int level) {
+  const GHExt::PatchData::LevelData *leveldata = nullptr;
+  for (const auto &patchdata : ghext->patchdata)
+    if (level < int(patchdata.leveldata.size()))
+      leveldata = &patchdata.leveldata.at(level);
+  assert(leveldata);
+  return *leveldata;
+}
+
+// Set the time and the time refinement factor to those of a level.
+// With subcycling, each level has its own time while it is evolved.
+// `origin_time` is the time at which the levels' iterations were
+// zero.
+void SetLevelTime(cGH *restrict const cctkGH, const int level,
+                  const CCTK_REAL origin_time) {
+  const auto &leveldata = find_leveldata(level);
+  const rat64 timefac = leveldata.delta_iteration.inv();
+  assert(timefac.den == 1);
+  cctkGH->cctk_timefac = timefac.num;
+  cctkGH->cctk_time =
+      origin_time + cctkGH->cctk_delta_time * CCTK_REAL(leveldata.iteration);
+  update_cctkGHs(cctkGH);
+}
+
+// Whether the bins at the end of a time step are running (POSTSTEP,
+// CHECKPOINT, ANALYSIS) or the simulation is terminating (TERMINATE).
+// With subcycling, a SYNC is then possible only on levels that are at
+// the same time as the next coarser level; see `SyncGroupsByDirI`.
+bool in_end_of_step_bin = false;
+
+// How the coarse-fine ghost zones of a level are filled
+enum class prolongation_source_t {
+  // from the state of the next coarser level
+  coarse_state,
+  // from the state of the next coarser level, interpolated linearly
+  // in time between its two newest time levels
+  coarse_blend,
+  // from the Runge-Kutta stages that the time integrator has stored
+  // on the next coarser level
+  rk_stages,
+};
+
+prolongation_source_t find_prolongation_source(
+    const GHExt::PatchData::LevelData &leveldata,
+    const GHExt::PatchData::LevelData &coarseleveldata,
+    const GHExt::PatchData::LevelData::GroupData &groupdata,
+    const GHExt::PatchData::LevelData::GroupData &coarsegroupdata,
+    const int tl) {
+  DECLARE_CCTK_PARAMETERS;
+  // Without subcycling, all levels are at the same time. With
+  // subcycling, only the current time level is handled specially.
+  if (!use_subcycling || tl != 0)
+    return prolongation_source_t::coarse_state;
+  if (groupdata.rk_fill)
+    return prolongation_source_t::rk_stages;
+  if (coarseleveldata.iteration != leveldata.iteration &&
+      coarsegroupdata.mfab.size() >= 2)
+    return prolongation_source_t::coarse_blend;
+  return prolongation_source_t::coarse_state;
+}
+
+// Whether there is a group with a flux register
+bool have_flux_registers() {
+  for (const auto &patchdata : ghext->patchdata)
+    for (const auto &leveldata : patchdata.leveldata)
+      for (const auto &groupdata : leveldata.groupdata)
+        if (groupdata && groupdata->freg)
+          return true;
+  return false;
+}
+
+} // namespace
+
 // Schedule initialisation
 int Initialise(tFleshConfig *config) {
   DECLARE_CCTK_PARAMETERS;
@@ -1038,6 +1116,14 @@ int Initialise(tFleshConfig *config) {
       !CCTK_EQUALS(presync_mode, "presync-only"))
     CCTK_ERROR("CarpetX currently requires Cactus::presync_mode = "
                "\"mixed-error\" or \"presync-only\"");
+
+  // Check settings that subcycling does not support
+  if (use_subcycling && restrict_during_sync)
+    CCTK_ERROR("CarpetX requires CarpetX::restrict_during_sync = \"no\" when "
+               "CarpetX::use_subcycling = \"yes\"");
+  if (use_subcycling && CCTK_EQUALS(presync_mode, "presync-only"))
+    CCTK_ERROR("CarpetX requires Cactus::presync_mode = \"mixed-error\" when "
+               "CarpetX::use_subcycling = \"yes\"");
 
   // Initialise iteration and time
   cctkGH->cctk_iteration = 0;
@@ -1129,7 +1215,9 @@ int Initialise(tFleshConfig *config) {
         CCTK_REAL mindx1 = 1.0 / 0.0;
         for (int d = 0; d < dim; ++d)
           mindx1 = fmin(mindx1, dx[d]);
-        mindx1 = ldexp(mindx1, -(int(patchdata.leveldata.size()) - 1));
+        // With subcycling, this is the step size of the coarsest level
+        if (!use_subcycling)
+          mindx1 = ldexp(mindx1, -(int(patchdata.leveldata.size()) - 1));
         mindx = fmin(mindx, mindx1);
       }
       cctkGH->cctk_delta_time = dtfac * mindx;
@@ -1168,7 +1256,9 @@ int Initialise(tFleshConfig *config) {
           CCTK_REAL mindx1 = 1.0 / 0.0;
           for (int d = 0; d < dim; ++d)
             mindx1 = fmin(mindx1, dx[d]);
-          mindx1 = ldexp(mindx1, -(int(patchdata.leveldata.size()) - 1));
+          // With subcycling, this is the step size of the coarsest level
+          if (!use_subcycling)
+            mindx1 = ldexp(mindx1, -(int(patchdata.leveldata.size()) - 1));
           mindx = fmin(mindx, mindx1);
         }
         cctkGH->cctk_delta_time = dtfac * mindx;
@@ -1331,7 +1421,9 @@ int Initialise(tFleshConfig *config) {
               CCTK_REAL mindx1 = 1.0 / 0.0;
               for (int d = 0; d < dim; ++d)
                 mindx1 = fmin(mindx1, dx[d]);
-              mindx1 = ldexp(mindx1, -(int(patchdata.leveldata.size()) - 1));
+              // With subcycling, this is the step size of the coarsest level
+              if (!use_subcycling)
+                mindx1 = ldexp(mindx1, -(int(patchdata.leveldata.size()) - 1));
               mindx = fmin(mindx, mindx1);
             }
             cctkGH->cctk_delta_time = dtfac * mindx;
@@ -1364,6 +1456,11 @@ int Initialise(tFleshConfig *config) {
   assert(!active_levels);
   active_levels = std::make_optional<active_levels_t>();
 
+  // All levels are at the same time. From here on, show the time
+  // refinement factor of the finest level, as at the end of a step.
+  if (use_subcycling)
+    SetLevelTime(cctkGH, ghext->num_levels() - 1, cctkGH->cctk_time);
+
   if (!restrict_during_sync) {
     // Restrict
     assert(active_levels);
@@ -1384,6 +1481,15 @@ int Initialise(tFleshConfig *config) {
 
   return 0;
 } // namespace CarpetX
+
+bool levels_are_aligned() {
+  const rat64 iteration = ghext->patchdata.at(0).leveldata.at(0).iteration;
+  for (const auto &patchdata : ghext->patchdata)
+    for (const auto &leveldata : patchdata.leveldata)
+      if (leveldata.iteration != iteration)
+        return false;
+  return true;
+}
 
 bool EvolutionIsDone(cGH *restrict const cctkGH) {
   DECLARE_CCTK_PARAMETERS;
@@ -1498,8 +1604,6 @@ void CycleTimelevels(cGH *restrict const cctkGH) {
   static Timer timer("CycleTimelevels");
   Interval interval(timer);
 
-  cctkGH->cctk_iteration += 1;
-  cctkGH->cctk_time += cctkGH->cctk_delta_time;
   update_cctkGHs(cctkGH);
 
   // TODO: Parallelize over groups
@@ -1608,6 +1712,13 @@ int Evolve(tFleshConfig *config) {
 #pragma omp critical
   CCTK_VINFO("Starting evolution...");
 
+  // The levels count their iterations from here on. With subcycling,
+  // the time of a level is calculated from its iteration.
+  for (const auto &patchdata : ghext->patchdata)
+    for (const auto &leveldata : patchdata.leveldata)
+      assert(leveldata.iteration == 0);
+  const CCTK_REAL origin_time = cctkGH->cctk_time;
+
   double total_evolution_time = 0;
   double total_evolution_output_time = 0;
   int total_iterations = 0;
@@ -1628,7 +1739,10 @@ int Evolve(tFleshConfig *config) {
     }
   }
 
-  while (!EvolutionIsDone(cctkGH)) {
+  // With subcycling, the evolution ends when all levels are at the
+  // same time. Only then can a checkpoint be written; see
+  // `Checkpoint`.
+  while (!(EvolutionIsDone(cctkGH) && levels_are_aligned())) {
 
     const double start_time = gettime();
 
@@ -1666,7 +1780,16 @@ int Evolve(tFleshConfig *config) {
         }
         patchdata.amrcore->SetMaxGridSize(max_grid_sizes_vec);
 
-        patchdata.amrcore->regrid(0, time);
+        // With subcycling, only the levels that have reached the time
+        // of the finest level can be regridded. Regrid the levels
+        // above the coarsest of these.
+        int base_level = old_numlevels - 1;
+        while (base_level > 0 &&
+               patchdata.leveldata.at(base_level - 1).iteration ==
+                   patchdata.leveldata.at(base_level).iteration)
+          --base_level;
+
+        patchdata.amrcore->regrid(base_level, time);
 
         const int new_numlevels = patchdata.amrcore->finestLevel() + 1;
         const int max_numlevels = patchdata.amrcore->maxLevel() + 1;
@@ -1729,7 +1852,9 @@ int Evolve(tFleshConfig *config) {
             CCTK_REAL mindx1 = 1.0 / 0.0;
             for (int d = 0; d < dim; ++d)
               mindx1 = fmin(mindx1, dx[d]);
-            mindx1 = ldexp(mindx1, -(int(patchdata.leveldata.size()) - 1));
+            // With subcycling, this is the step size of the coarsest level
+            if (!use_subcycling)
+              mindx1 = ldexp(mindx1, -(int(patchdata.leveldata.size()) - 1));
             mindx = fmin(mindx, mindx1);
           }
           cctkGH->cctk_delta_time = dtfac * mindx;
@@ -1760,12 +1885,16 @@ int Evolve(tFleshConfig *config) {
       for (const auto &leveldata : patchdata.leveldata)
         iteration = min(iteration, leveldata.iteration);
 
+    // Count iterations. With subcycling, an iteration is a step of the
+    // finest level.
+    cctkGH->cctk_iteration += 1;
+
     // Loop over all levels, in batches that combine levels that don't
     // subcycle. The level range is [min_level, max_level).
-    int min_level = 0;
-    while (min_level < ghext->num_levels()) {
+    for (int min_level = 0, max_level; min_level < ghext->num_levels();
+         min_level = max_level) {
       // Find end of batch
-      int max_level = min_level + 1;
+      max_level = min_level + 1;
 
       while (max_level < ghext->num_levels()) {
         bool level_is_subcycling_level = false;
@@ -1786,7 +1915,7 @@ int Evolve(tFleshConfig *config) {
           level_iteration = patchdata.leveldata.at(min_level).iteration;
       assert(level_iteration != -1);
       if (level_iteration > iteration)
-        break;
+        continue;
 
       active_levels = std::make_optional<active_levels_t>(min_level, max_level);
 
@@ -1794,6 +1923,12 @@ int Evolve(tFleshConfig *config) {
       active_levels->loop_serially([&](auto &restrict leveldata) {
         leveldata.iteration += leveldata.delta_iteration;
       });
+
+      // Advance time on this batch of levels
+      if (use_subcycling)
+        SetLevelTime(cctkGH, min_level, origin_time);
+      else
+        cctkGH->cctk_time += cctkGH->cctk_delta_time;
 
       // We cannot invalidate all non-evolved variables. ODESolvers
       // calculates things in ODESolvers_Poststep, and we want to use
@@ -1805,30 +1940,69 @@ int Evolve(tFleshConfig *config) {
       CCTK_Traverse(cctkGH, "CCTK_PRESTEP");
       CCTK_Traverse(cctkGH, "CCTK_EVOL");
 
-      // Reflux
-      // TODO: These loop bounds are wrong for subcycling
-      assert(active_levels);
-      for (int level = ghext->num_levels() - 2; level >= 0; --level)
-        Reflux(cctkGH, level);
+      active_levels = std::optional<active_levels_t>();
+    } // for min_level
 
-      if (!restrict_during_sync) {
-        // Restrict
-        // TODO: These loop bounds are wrong for subcycling
+    // Finish the step on the levels that have reached the time of the
+    // finest level. Without subcycling, these are all levels. The
+    // level range is [min_level, num_levels).
+    {
+      int min_level = ghext->num_levels() - 1;
+      while (min_level > 0 && find_leveldata(min_level - 1).iteration ==
+                                  find_leveldata(min_level).iteration)
+        --min_level;
+
+      active_levels =
+          std::make_optional<active_levels_t>(min_level, ghext->num_levels());
+      if (use_subcycling)
+        SetLevelTime(cctkGH, ghext->num_levels() - 1, origin_time);
+
+      // All but the coarsest of these levels are now at the same time
+      // as their next coarser level. Their coarse-fine ghost zones
+      // are prolongated from there again.
+      for (const auto &patchdata : ghext->patchdata)
+        for (const auto &leveldata : patchdata.leveldata)
+          if (leveldata.level > min_level)
+            for (const auto &groupdata : leveldata.groupdata)
+              if (groupdata)
+                groupdata->rk_fill.reset();
+
+      // Reflux
+      if (use_subcycling) {
+        static bool did_warn = false;
+        if (do_reflux && !did_warn && have_flux_registers()) {
+          did_warn = true;
+          CCTK_WARN(CCTK_WARN_ALERT,
+                    "CarpetX does not reflux when CarpetX::use_subcycling = "
+                    "\"yes\"");
+        }
+      } else {
         for (int level = ghext->num_levels() - 2; level >= 0; --level)
+          Reflux(cctkGH, level);
+      }
+
+      // With subcycling, there is nothing to restrict if only the
+      // finest level has reached this time
+      if (!restrict_during_sync &&
+          (!use_subcycling || ghext->num_levels() - min_level >= 2)) {
+        // Restrict
+        for (int level = ghext->num_levels() - 2; level >= min_level; --level)
           Restrict(cctkGH, level);
         CCTK_Traverse(cctkGH, "CCTK_POSTRESTRICT");
       }
 
+      in_end_of_step_bin = true;
       CCTK_Traverse(cctkGH, "CCTK_POSTSTEP");
       CCTK_Traverse(cctkGH, "CCTK_CHECKPOINT");
       CCTK_Traverse(cctkGH, "CCTK_ANALYSIS");
+      in_end_of_step_bin = false;
       const double output_start_time = gettime();
       CCTK_OutputGH(cctkGH);
       const double output_finish_time = gettime();
       total_evolution_output_time += output_finish_time - output_start_time;
 
       active_levels = std::optional<active_levels_t>();
-    } // for min_level
+    }
 
     const double waiting_start_time = gettime();
     MPI_Barrier(MPI_COMM_WORLD);
@@ -1924,7 +2098,9 @@ int Shutdown(tFleshConfig *config) {
   assert(!active_levels);
   active_levels = std::make_optional<active_levels_t>();
 
+  in_end_of_step_bin = true;
   CCTK_Traverse(cctkGH, "CCTK_TERMINATE");
+  in_end_of_step_bin = false;
 
   active_levels = std::optional<active_levels_t>();
   active_levels = std::make_optional<active_levels_t>(0, 0);
@@ -2437,10 +2613,46 @@ int SyncGroupsByDirI(const cGH *restrict cctkGH, int numgroups,
         assert(coarsegroupdata.numvars == groupdata.numvars);
 
         for (int tl = 0; tl < sync_tl0; ++tl) {
+          const prolongation_source_t source = find_prolongation_source(
+              leveldata, coarseleveldata, groupdata, coarsegroupdata, tl);
+
+          // With subcycling, the next coarser level may be ahead in
+          // time. Its state is then not the one that this level's
+          // ghost zones need. The time integrator provides for this
+          // while it takes a time step, but not afterwards.
+          if (use_subcycling && in_end_of_step_bin &&
+              coarseleveldata.iteration != leveldata.iteration &&
+              source != prolongation_source_t::rk_stages)
+            CCTK_VERROR(
+                "Cannot SYNC group %s on patch %d, refinement level %d at "
+                "iteration %d: With CarpetX::use_subcycling = \"yes\", the "
+                "next coarser level is ahead in time at this iteration. "
+                "CCTK_POSTSTEP, CCTK_CHECKPOINT, CCTK_ANALYSIS and "
+                "CCTK_TERMINATE then run only on the levels that have "
+                "reached the current time, and a SYNC would fill the "
+                "coarse-fine ghost zones of the coarsest of these from a "
+                "level at a later time. Remove the SYNC: write pointwise "
+                "quantities everywhere, and leave the ghost zones of "
+                "quantities that need a stencil invalid.",
+                CCTK_FullGroupName(gi), leveldata.patch, level,
+                cctkGH->cctk_iteration);
+
+          // The Runge-Kutta stages are not grid functions
+          if (source == prolongation_source_t::rk_stages)
+            continue;
+
           for (int vi = 0; vi < groupdata.numvars; ++vi) {
             error_if_invalid(coarsegroupdata, vi, tl, make_valid_int(), []() {
               return "SyncGroupsByDirI on coarse level before prolongation";
             });
+            if (source == prolongation_source_t::coarse_blend)
+              error_if_invalid(coarsegroupdata, vi, tl + 1, make_valid_int(),
+                               []() {
+                                 return "SyncGroupsByDirI on coarse level "
+                                        "before prolongation: The old time "
+                                        "level is needed to interpolate in "
+                                        "time";
+                               });
           }
         } // for tl
 
@@ -2519,18 +2731,39 @@ int SyncGroupsByDirI(const cGH *restrict cctkGH, int numgroups,
         amrex::Interpolater *const interpolator = groupdata.interpolator;
 
         for (int tl = 0; tl < sync_tl; ++tl) {
+          const prolongation_source_t source = find_prolongation_source(
+              leveldata, coarseleveldata, groupdata, coarsegroupdata, tl);
 
-          tasks1.submit_serially([&tasks2, &tasks3, &leveldata, &groupdata,
-                                  &coarsegroupdata, interpolator, tl]() {
-            FillPatch_ProlongateGhosts(tasks2, tasks3, groupdata,
-                                       coarsegroupdata, *groupdata.mfab.at(tl),
-                                       *coarsegroupdata.mfab.at(tl),
-                                       ghext->patchdata.at(leveldata.patch)
-                                           .amrcore->Geom(leveldata.level),
-                                       ghext->patchdata.at(leveldata.patch)
-                                           .amrcore->Geom(leveldata.level - 1),
-                                       interpolator, groupdata.bcrecs);
-          });
+          // The fraction of the coarse level's time step that has
+          // passed at this level's time
+          const CCTK_REAL w_new = CCTK_REAL(
+              (leveldata.iteration -
+               (coarseleveldata.iteration - coarseleveldata.delta_iteration)) /
+              coarseleveldata.delta_iteration);
+
+          tasks1.submit_serially(
+              [&tasks2, &tasks3, &leveldata, &coarseleveldata, &groupdata,
+               &coarsegroupdata, interpolator, tl, source, w_new, cctkGH]() {
+                const amrex::MultiFab *const cmfab_old =
+                    source == prolongation_source_t::coarse_blend
+                        ? coarsegroupdata.mfab.at(tl + 1).get()
+                        : nullptr;
+                std::function<void(amrex::MultiFab &)> fill_crse_patch;
+                if (source == prolongation_source_t::rk_stages)
+                  fill_crse_patch = [&](amrex::MultiFab &crse_patch) {
+                    FillRKCoarsePatch(crse_patch, leveldata, coarseleveldata,
+                                      groupdata, cctkGH->cctk_delta_time);
+                  };
+                FillPatch_ProlongateGhosts(
+                    tasks2, tasks3, groupdata, coarsegroupdata,
+                    *groupdata.mfab.at(tl), *coarsegroupdata.mfab.at(tl),
+                    ghext->patchdata.at(leveldata.patch)
+                        .amrcore->Geom(leveldata.level),
+                    ghext->patchdata.at(leveldata.patch)
+                        .amrcore->Geom(leveldata.level - 1),
+                    interpolator, groupdata.bcrecs, cmfab_old, w_new,
+                    fill_crse_patch);
+              });
 
         } // for tl
 

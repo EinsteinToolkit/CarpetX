@@ -622,6 +622,18 @@ void Checkpoint(const cGH *const restrict cctkGH) {
         cctkGH->cctk_iteration);
     return;
   }
+
+  // With subcycling, the refinement boundary of a level that is
+  // behind its next coarser level is filled from data that the time
+  // integrator has stored on that level. These data are not
+  // checkpointed, and the levels restart at the same time when
+  // recovering.
+  if (!levels_are_aligned())
+    CCTK_VERROR("Cannot checkpoint at iteration %d: With "
+                "CarpetX::use_subcycling = \"yes\", a checkpoint can only be "
+                "written when all refinement levels are at the same time",
+                cctkGH->cctk_iteration);
+
   last_checkpoint_iteration = cctkGH->cctk_iteration;
 
   static Timer timer("Checkpoint");
@@ -706,6 +718,14 @@ namespace {
 // because one had already been written for this iteration.
 int last_walltime_trigger_runtime = 0; // seconds
 
+// The triggers that have fired since the last checkpoint that
+// `CarpetX_Checkpoint` wrote. With subcycling, a checkpoint can only
+// be written when all levels are at the same time. If a trigger fires
+// at another iteration, then the checkpoint is written at the next
+// iteration at which this is the case.
+bool checkpoint_by_iteration_is_pending = false;
+bool checkpoint_by_walltime_is_pending = false;
+
 // Whether the walltime criterion `IO::checkpoint_every_walltime_hours` is met
 // at run time `runtime` (seconds since the start of this run), advancing the
 // trigger's state when it is.
@@ -785,18 +805,25 @@ extern "C" void CarpetX_Checkpoint(CCTK_ARGUMENTS) {
   int runtime = CCTK_RunTime(); // seconds
   MPI_Bcast(&runtime, 1, MPI_INT, 0, MPI_COMM_WORLD);
 
-  const bool checkpoint_by_iteration =
-      checkpoint_every > 0 && cctk_iteration % checkpoint_every == 0;
-  const bool checkpoint_by_walltime = CheckWalltimeTrigger(runtime);
+  if (checkpoint_every > 0 && cctk_iteration % checkpoint_every == 0)
+    checkpoint_by_iteration_is_pending = true;
+  if (CheckWalltimeTrigger(runtime))
+    checkpoint_by_walltime_is_pending = true;
 
-  if (checkpoint_by_iteration || checkpoint_by_walltime) {
+  // Without subcycling, the levels are always aligned
+  if ((checkpoint_by_iteration_is_pending ||
+       checkpoint_by_walltime_is_pending) &&
+      levels_are_aligned()) {
     CCTK_VINFO("Checkpointing at iteration %d, time %f, run time %.2f h "
                "(triggered by %s)",
                cctk_iteration, double(cctk_time), double(runtime / 3600.0),
-               DescribeTriggers("checkpoint_every", checkpoint_by_iteration,
+               DescribeTriggers("checkpoint_every",
+                                checkpoint_by_iteration_is_pending,
                                 "checkpoint_every_walltime_hours",
-                                checkpoint_by_walltime)
+                                checkpoint_by_walltime_is_pending)
                    .c_str());
+    checkpoint_by_iteration_is_pending = false;
+    checkpoint_by_walltime_is_pending = false;
     Checkpoint(cctkGH);
   }
 }

@@ -232,6 +232,10 @@ void leave_local_mode(cGH *restrict cctkGH,
 
 void synchronize();
 
+// Whether all refinement levels are at the same time. This is always
+// the case without subcycling in time.
+bool levels_are_aligned();
+
 // These functions are defined in valid.cxx. These prototypes should
 // be moved to valid.hxx. Unfortunately, they depend on GHExt, which is declared
 // in driver.hxx, which includes valid.hxx. Declaring the prorotypes here avoids

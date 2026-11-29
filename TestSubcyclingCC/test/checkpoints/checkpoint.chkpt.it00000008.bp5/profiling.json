@@ -1,0 +1,3 @@
+[
+{ "rank":0, "start":"Sun_Nov_29_13:51:33_2026","PDW_mus": 33, "PDW":{"mus":33, "nCalls":2},"ES_mus": 187, "ES":{"mus":187, "nCalls":1},"ES_meta1_mus": 3, "ES_meta1":{"mus":3, "nCalls":1},"ES_meta2_mus": 83, "ES_meta2":{"mus":83, "nCalls":1},"ES_close_mus": 99, "ES_close":{"mus":99, "nCalls":1},"ES_AWD_mus": 1, "ES_AWD":{"mus":1, "nCalls":1}, "databytes":0, "metadatabytes":0, "metametadatabytes":0, "transport_0":{"type":"File_POSIX", "wbytes":180352, "close":{"mus":91, "nCalls":1}, "write":{"mus":25, "nCalls":1}, "open":{"mus":69, "nCalls":1}}, "transport_1":{"type":"File_POSIX", "wbytes":42384, "close":{"mus":18, "nCalls":1}, "write":{"mus":29, "nCalls":5}, "open":{"mus":58, "nCalls":1}} }
+]
