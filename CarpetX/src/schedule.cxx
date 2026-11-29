@@ -1730,7 +1730,16 @@ int Evolve(tFleshConfig *config) {
         }
         patchdata.amrcore->SetMaxGridSize(max_grid_sizes_vec);
 
-        patchdata.amrcore->regrid(0, time);
+        // With subcycling, only the levels that have reached the time
+        // of the finest level can be regridded. Regrid the levels
+        // above the coarsest of these.
+        int base_level = old_numlevels - 1;
+        while (base_level > 0 &&
+               patchdata.leveldata.at(base_level - 1).iteration ==
+                   patchdata.leveldata.at(base_level).iteration)
+          --base_level;
+
+        patchdata.amrcore->regrid(base_level, time);
 
         const int new_numlevels = patchdata.amrcore->finestLevel() + 1;
         const int max_numlevels = patchdata.amrcore->maxLevel() + 1;

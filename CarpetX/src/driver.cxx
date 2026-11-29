@@ -1250,16 +1250,18 @@ void CactusAmrCore::MakeNewLevelFromCoarse(
 #pragma omp critical
     CCTK_VINFO("MakeNewLevelFromCoarse patch %d level %d", patch, level);
 
-  assert(!use_subcycling);
   assert(level > 0);
 
   SetupLevel(level, ba, dm, []() { return "MakeNewLevelFromCoarse"; });
 
   // Prolongate
-  assert(!use_subcycling);
   auto &patchdata = ghext->patchdata.at(patch);
   auto &leveldata = patchdata.leveldata.at(level);
   auto &coarseleveldata = patchdata.leveldata.at(level - 1);
+
+  // The new level starts at the same time as the next coarser level
+  assert(leveldata.iteration == coarseleveldata.iteration);
+
   const active_levels_t active_levels(level, level + 1, patch, patch + 1);
   const active_levels_t active_coarse_levels(level - 1, level, patch,
                                              patch + 1);
@@ -1358,8 +1360,12 @@ void CactusAmrCore::RemakeLevel(const int level, const amrex::Real time,
   const active_levels_t active_coarse_levels(level - 1, level, patch,
                                              patch + 1);
 
-  // Copy or prolongate
-  assert(!use_subcycling);
+  // Copy or prolongate. With subcycling, this is only possible while
+  // this level is at the same time as the next coarser level.
+  if (leveldata.iteration != coarseleveldata.iteration)
+    CCTK_VERROR("Cannot regrid patch %d level %d: it is not at the same time "
+                "as the next coarser level",
+                patch, level);
 
   // Check old level
   const int num_groups = CCTK_NumGroups();
@@ -1411,9 +1417,6 @@ void CactusAmrCore::RemakeLevel(const int level, const amrex::Real time,
   assert(ba.ixType() == amrex::IndexType(amrex::IndexType::CELL,
                                          amrex::IndexType::CELL,
                                          amrex::IndexType::CELL));
-
-  // We assume that this level is at the same time as the next coarser level
-  assert(leveldata.iteration == coarseleveldata.iteration);
 
   // Update LevelData data structure
   GHExt::PatchData::LevelData oldleveldata(patch, level, ba, dm,
