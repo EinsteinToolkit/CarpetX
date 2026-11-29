@@ -1,0 +1,26 @@
+IMPLEMENTS: TestSubcyclingCC
+
+INHERITS: BoxInBox
+
+USES INCLUDE HEADER: loop_device.hxx
+USES INCLUDE HEADER: vect.hxx
+
+
+
+CCTK_REAL state TYPE=gf CENTERING={ccc} TAGS='rhs="rhs" dependents="error"'
+{
+  u
+  rho
+} "Scalar wave state vector (cell centred)"
+
+CCTK_REAL rhs TYPE=gf CENTERING={ccc} TAGS='checkpoint="no"'
+{
+  u_rhs
+  rho_rhs
+} "RHS of scalar wave state vector"
+
+CCTK_REAL error TYPE=gf CENTERING={ccc} TAGS='checkpoint="no"'
+{
+  u_err
+  rho_err
+} "Error in scalar wave state vector"

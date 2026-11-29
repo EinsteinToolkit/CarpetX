@@ -1,0 +1,3 @@
+SRCS = testsubcyclingcc.cxx
+
+SUBDIRS =
