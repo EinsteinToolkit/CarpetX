@@ -1482,6 +1482,15 @@ int Initialise(tFleshConfig *config) {
   return 0;
 } // namespace CarpetX
 
+bool levels_are_aligned() {
+  const rat64 iteration = ghext->patchdata.at(0).leveldata.at(0).iteration;
+  for (const auto &patchdata : ghext->patchdata)
+    for (const auto &leveldata : patchdata.leveldata)
+      if (leveldata.iteration != iteration)
+        return false;
+  return true;
+}
+
 bool EvolutionIsDone(cGH *restrict const cctkGH) {
   DECLARE_CCTK_PARAMETERS;
 
@@ -1730,7 +1739,10 @@ int Evolve(tFleshConfig *config) {
     }
   }
 
-  while (!EvolutionIsDone(cctkGH)) {
+  // With subcycling, the evolution ends when all levels are at the
+  // same time. Only then can a checkpoint be written; see
+  // `Checkpoint`.
+  while (!(EvolutionIsDone(cctkGH) && levels_are_aligned())) {
 
     const double start_time = gettime();
 
