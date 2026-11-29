@@ -494,6 +494,7 @@ void update_cctkGH(cGH *const cctkGH, const cGH *const sourceGH) {
   cctkGH->cctk_iteration = sourceGH->cctk_iteration;
   cctkGH->cctk_time = sourceGH->cctk_time;
   cctkGH->cctk_delta_time = sourceGH->cctk_delta_time;
+  cctkGH->cctk_timefac = sourceGH->cctk_timefac;
   // for (int d = 0; d < dim; ++d)
   //   cctkGH->cctk_origin_space[d] = sourceGH->cctk_origin_space[d];
   // for (int d = 0; d < dim; ++d)
@@ -1023,6 +1024,45 @@ std::vector<clause_t> decode_clauses(const cFunctionData *restrict attribute,
   return result;
 }
 
+namespace {
+
+// Find the data of a level. Its iteration is the same on all patches.
+const GHExt::PatchData::LevelData &find_leveldata(const int level) {
+  const GHExt::PatchData::LevelData *leveldata = nullptr;
+  for (const auto &patchdata : ghext->patchdata)
+    if (level < int(patchdata.leveldata.size()))
+      leveldata = &patchdata.leveldata.at(level);
+  assert(leveldata);
+  return *leveldata;
+}
+
+// Set the time and the time refinement factor to those of a level.
+// With subcycling, each level has its own time while it is evolved.
+// `origin_time` is the time at which the levels' iterations were
+// zero.
+void SetLevelTime(cGH *restrict const cctkGH, const int level,
+                  const CCTK_REAL origin_time) {
+  const auto &leveldata = find_leveldata(level);
+  const rat64 timefac = leveldata.delta_iteration.inv();
+  assert(timefac.den == 1);
+  cctkGH->cctk_timefac = timefac.num;
+  cctkGH->cctk_time =
+      origin_time + cctkGH->cctk_delta_time * CCTK_REAL(leveldata.iteration);
+  update_cctkGHs(cctkGH);
+}
+
+// Whether there is a group with a flux register
+bool have_flux_registers() {
+  for (const auto &patchdata : ghext->patchdata)
+    for (const auto &leveldata : patchdata.leveldata)
+      for (const auto &groupdata : leveldata.groupdata)
+        if (groupdata && groupdata->freg)
+          return true;
+  return false;
+}
+
+} // namespace
+
 // Schedule initialisation
 int Initialise(tFleshConfig *config) {
   DECLARE_CCTK_PARAMETERS;
@@ -1137,7 +1177,9 @@ int Initialise(tFleshConfig *config) {
         CCTK_REAL mindx1 = 1.0 / 0.0;
         for (int d = 0; d < dim; ++d)
           mindx1 = fmin(mindx1, dx[d]);
-        mindx1 = ldexp(mindx1, -(int(patchdata.leveldata.size()) - 1));
+        // With subcycling, this is the step size of the coarsest level
+        if (!use_subcycling)
+          mindx1 = ldexp(mindx1, -(int(patchdata.leveldata.size()) - 1));
         mindx = fmin(mindx, mindx1);
       }
       cctkGH->cctk_delta_time = dtfac * mindx;
@@ -1176,7 +1218,9 @@ int Initialise(tFleshConfig *config) {
           CCTK_REAL mindx1 = 1.0 / 0.0;
           for (int d = 0; d < dim; ++d)
             mindx1 = fmin(mindx1, dx[d]);
-          mindx1 = ldexp(mindx1, -(int(patchdata.leveldata.size()) - 1));
+          // With subcycling, this is the step size of the coarsest level
+          if (!use_subcycling)
+            mindx1 = ldexp(mindx1, -(int(patchdata.leveldata.size()) - 1));
           mindx = fmin(mindx, mindx1);
         }
         cctkGH->cctk_delta_time = dtfac * mindx;
@@ -1339,7 +1383,9 @@ int Initialise(tFleshConfig *config) {
               CCTK_REAL mindx1 = 1.0 / 0.0;
               for (int d = 0; d < dim; ++d)
                 mindx1 = fmin(mindx1, dx[d]);
-              mindx1 = ldexp(mindx1, -(int(patchdata.leveldata.size()) - 1));
+              // With subcycling, this is the step size of the coarsest level
+              if (!use_subcycling)
+                mindx1 = ldexp(mindx1, -(int(patchdata.leveldata.size()) - 1));
               mindx = fmin(mindx, mindx1);
             }
             cctkGH->cctk_delta_time = dtfac * mindx;
@@ -1371,6 +1417,11 @@ int Initialise(tFleshConfig *config) {
 
   assert(!active_levels);
   active_levels = std::make_optional<active_levels_t>();
+
+  // All levels are at the same time. From here on, show the time
+  // refinement factor of the finest level, as at the end of a step.
+  if (use_subcycling)
+    SetLevelTime(cctkGH, ghext->num_levels() - 1, cctkGH->cctk_time);
 
   if (!restrict_during_sync) {
     // Restrict
@@ -1506,8 +1557,6 @@ void CycleTimelevels(cGH *restrict const cctkGH) {
   static Timer timer("CycleTimelevels");
   Interval interval(timer);
 
-  cctkGH->cctk_iteration += 1;
-  cctkGH->cctk_time += cctkGH->cctk_delta_time;
   update_cctkGHs(cctkGH);
 
   // TODO: Parallelize over groups
@@ -1615,6 +1664,13 @@ int Evolve(tFleshConfig *config) {
 
 #pragma omp critical
   CCTK_VINFO("Starting evolution...");
+
+  // The levels count their iterations from here on. With subcycling,
+  // the time of a level is calculated from its iteration.
+  for (const auto &patchdata : ghext->patchdata)
+    for (const auto &leveldata : patchdata.leveldata)
+      assert(leveldata.iteration == 0);
+  const CCTK_REAL origin_time = cctkGH->cctk_time;
 
   double total_evolution_time = 0;
   double total_evolution_output_time = 0;
@@ -1737,7 +1793,9 @@ int Evolve(tFleshConfig *config) {
             CCTK_REAL mindx1 = 1.0 / 0.0;
             for (int d = 0; d < dim; ++d)
               mindx1 = fmin(mindx1, dx[d]);
-            mindx1 = ldexp(mindx1, -(int(patchdata.leveldata.size()) - 1));
+            // With subcycling, this is the step size of the coarsest level
+            if (!use_subcycling)
+              mindx1 = ldexp(mindx1, -(int(patchdata.leveldata.size()) - 1));
             mindx = fmin(mindx, mindx1);
           }
           cctkGH->cctk_delta_time = dtfac * mindx;
@@ -1768,12 +1826,16 @@ int Evolve(tFleshConfig *config) {
       for (const auto &leveldata : patchdata.leveldata)
         iteration = min(iteration, leveldata.iteration);
 
+    // Count iterations. With subcycling, an iteration is a step of the
+    // finest level.
+    cctkGH->cctk_iteration += 1;
+
     // Loop over all levels, in batches that combine levels that don't
     // subcycle. The level range is [min_level, max_level).
-    int min_level = 0;
-    while (min_level < ghext->num_levels()) {
+    for (int min_level = 0, max_level; min_level < ghext->num_levels();
+         min_level = max_level) {
       // Find end of batch
-      int max_level = min_level + 1;
+      max_level = min_level + 1;
 
       while (max_level < ghext->num_levels()) {
         bool level_is_subcycling_level = false;
@@ -1794,7 +1856,7 @@ int Evolve(tFleshConfig *config) {
           level_iteration = patchdata.leveldata.at(min_level).iteration;
       assert(level_iteration != -1);
       if (level_iteration > iteration)
-        break;
+        continue;
 
       active_levels = std::make_optional<active_levels_t>(min_level, max_level);
 
@@ -1802,6 +1864,12 @@ int Evolve(tFleshConfig *config) {
       active_levels->loop_serially([&](auto &restrict leveldata) {
         leveldata.iteration += leveldata.delta_iteration;
       });
+
+      // Advance time on this batch of levels
+      if (use_subcycling)
+        SetLevelTime(cctkGH, min_level, origin_time);
+      else
+        cctkGH->cctk_time += cctkGH->cctk_delta_time;
 
       // We cannot invalidate all non-evolved variables. ODESolvers
       // calculates things in ODESolvers_Poststep, and we want to use
@@ -1813,16 +1881,43 @@ int Evolve(tFleshConfig *config) {
       CCTK_Traverse(cctkGH, "CCTK_PRESTEP");
       CCTK_Traverse(cctkGH, "CCTK_EVOL");
 
-      // Reflux
-      // TODO: These loop bounds are wrong for subcycling
-      assert(active_levels);
-      for (int level = ghext->num_levels() - 2; level >= 0; --level)
-        Reflux(cctkGH, level);
+      active_levels = std::optional<active_levels_t>();
+    } // for min_level
 
-      if (!restrict_during_sync) {
-        // Restrict
-        // TODO: These loop bounds are wrong for subcycling
+    // Finish the step on the levels that have reached the time of the
+    // finest level. Without subcycling, these are all levels. The
+    // level range is [min_level, num_levels).
+    {
+      int min_level = ghext->num_levels() - 1;
+      while (min_level > 0 && find_leveldata(min_level - 1).iteration ==
+                                  find_leveldata(min_level).iteration)
+        --min_level;
+
+      active_levels =
+          std::make_optional<active_levels_t>(min_level, ghext->num_levels());
+      if (use_subcycling)
+        SetLevelTime(cctkGH, ghext->num_levels() - 1, origin_time);
+
+      // Reflux
+      if (use_subcycling) {
+        static bool did_warn = false;
+        if (do_reflux && !did_warn && have_flux_registers()) {
+          did_warn = true;
+          CCTK_WARN(CCTK_WARN_ALERT,
+                    "CarpetX does not reflux when CarpetX::use_subcycling = "
+                    "\"yes\"");
+        }
+      } else {
         for (int level = ghext->num_levels() - 2; level >= 0; --level)
+          Reflux(cctkGH, level);
+      }
+
+      // With subcycling, there is nothing to restrict if only the
+      // finest level has reached this time
+      if (!restrict_during_sync &&
+          (!use_subcycling || ghext->num_levels() - min_level >= 2)) {
+        // Restrict
+        for (int level = ghext->num_levels() - 2; level >= min_level; --level)
           Restrict(cctkGH, level);
         CCTK_Traverse(cctkGH, "CCTK_POSTRESTRICT");
       }
@@ -1836,7 +1931,7 @@ int Evolve(tFleshConfig *config) {
       total_evolution_output_time += output_finish_time - output_start_time;
 
       active_levels = std::optional<active_levels_t>();
-    } // for min_level
+    }
 
     const double waiting_start_time = gettime();
     MPI_Barrier(MPI_COMM_WORLD);
