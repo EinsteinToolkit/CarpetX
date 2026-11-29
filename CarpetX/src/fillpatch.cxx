@@ -45,10 +45,15 @@ void FillPatch_ProlongateGhosts(
     const GHExt::PatchData::LevelData::GroupData &coarsegroupdata,
     MultiFab &mfab, const MultiFab &cmfab, const Geometry &fgeom,
     const Geometry &cgeom, Interpolater *const mapper,
-    const Vector<BCRec> &bcrecs) {
+    const Vector<BCRec> &bcrecs, const MultiFab *const cmfab_old,
+    const CCTK_REAL w_new,
+    const std::function<void(MultiFab &)> &fill_crse_patch) {
   const IntVect &nghosts = mfab.nGrowVect();
   if (nghosts.max() == 0)
     return;
+
+  const bool do_fill = bool(fill_crse_patch);
+  const bool do_blend = !do_fill && cmfab_old && w_new != 1;
 
   const int ncomps = mfab.nComp();
   const IntVect ratio{2, 2, 2};
@@ -85,16 +90,35 @@ void FillPatch_ProlongateGhosts(
   MultiFab *const mfab_crse_patch_ptr =
       new MultiFab(make_mf_crse_patch<MultiFab>(fpc, ncomps));
   MultiFab &mfab_crse_patch = *mfab_crse_patch_ptr;
-  mf_set_domain_bndry(mfab_crse_patch, cgeom);
 
-  // This is not local
-  mfab_crse_patch.ParallelCopy_nowait(
-      cmfab, 0, 0, ncomps, IntVect{0} /* don't use coarse ghosts */,
-      mfab_crse_patch.nGrowVect(), cgeom.periodicity());
+  // Like `mfab_crse_patch`, for the old coarse data
+  MultiFab *mfab_crse_patch_old_ptr = nullptr;
+
+  if (do_fill) {
+    // This is local
+    fill_crse_patch(mfab_crse_patch);
+    mf_set_domain_bndry(mfab_crse_patch, cgeom);
+  } else {
+    mf_set_domain_bndry(mfab_crse_patch, cgeom);
+
+    // This is not local
+    mfab_crse_patch.ParallelCopy_nowait(
+        cmfab, 0, 0, ncomps, IntVect{0} /* don't use coarse ghosts */,
+        mfab_crse_patch.nGrowVect(), cgeom.periodicity());
+
+    if (do_blend) {
+      mfab_crse_patch_old_ptr =
+          new MultiFab(make_mf_crse_patch<MultiFab>(fpc, ncomps));
+      mf_set_domain_bndry(*mfab_crse_patch_old_ptr, cgeom);
+      mfab_crse_patch_old_ptr->ParallelCopy_nowait(
+          *cmfab_old, 0, 0, ncomps, IntVect{0} /* don't use coarse ghosts */,
+          mfab_crse_patch_old_ptr->nGrowVect(), cgeom.periodicity());
+    }
+  }
 
   tasks2.submit_serially([&tasks3, &groupdata, &coarsegroupdata, &mfab, &cgeom,
-                          &fgeom, mapper, &bcrecs, &fpc,
-                          mfab_crse_patch_ptr]() {
+                          &fgeom, mapper, &bcrecs, &fpc, mfab_crse_patch_ptr,
+                          mfab_crse_patch_old_ptr, w_new, do_fill]() {
     const IntVect &nghosts = mfab.nGrowVect();
     const int ncomps = mfab.nComp();
     const IntVect ratio{2, 2, 2};
@@ -104,7 +128,18 @@ void FillPatch_ProlongateGhosts(
     mfab.FillBoundary_finish();
 
     // Finish copying parts of coarse grid into temporary buffer
-    mfab_crse_patch.ParallelCopy_finish();
+    if (!do_fill)
+      mfab_crse_patch.ParallelCopy_finish();
+
+    // Interpolate the coarse data in time. This happens before the
+    // boundary conditions are applied, so that they are applied only
+    // once.
+    if (mfab_crse_patch_old_ptr) {
+      mfab_crse_patch_old_ptr->ParallelCopy_finish();
+      MultiFab::LinComb(mfab_crse_patch, w_new, mfab_crse_patch, 0, 1 - w_new,
+                        *mfab_crse_patch_old_ptr, 0, 0, ncomps, IntVect{0});
+      delete mfab_crse_patch_old_ptr;
+    }
 
     coarsegroupdata.apply_boundary_conditions(mfab_crse_patch);
 

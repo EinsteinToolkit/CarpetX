@@ -447,9 +447,10 @@ struct GHExt {
         std::unique_ptr<rk_bands_t> rk_bands;
 
         // Subcycling in time: The Runge-Kutta stage (counted from 1)
-        // after which the time integrator has updated the state on
-        // this level, if the coarse-fine ghost zones of the state
-        // have not yet been filled since. The next SYNC fills them
+        // after which the time integrator has last updated the state
+        // on this level, or 0 at the beginning of a time step. While
+        // this is set, the next coarser level is at a different time,
+        // and SYNC fills the coarse-fine ghost zones of the state
         // from `rk_bands`.
         struct rk_fill_t {
           rk_method_t method;

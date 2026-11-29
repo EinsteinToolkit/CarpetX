@@ -374,6 +374,14 @@ void StoreRKOldState(const int level, const std::vector<int> &groups,
   static Timer timer("StoreRKOldState");
   Interval interval(timer);
 
+  // The state on this level is at the beginning of a time step. The
+  // coarsest level has no coarse-fine ghost zones.
+  if (level > 0)
+    for (const auto &patchdata : ghext->patchdata)
+      if (level < int(patchdata.leveldata.size()))
+        for (const int gi : groups)
+          patchdata.leveldata.at(level).groupdata.at(gi)->rk_fill = {method, 0};
+
   for (const auto &patchdata : ghext->patchdata) {
     if (level + 1 >= int(patchdata.leveldata.size()))
       continue;
@@ -508,6 +516,7 @@ void FillRKCoarsePatch(amrex::MultiFab &crse_patch,
   // After the last stage, the state is the one at the end of this
   // level's step, which is the state before the first stage of a step
   // that begins there
+  assert(completed >= 0 && completed <= nstages);
   const bool step_done = completed == nstages;
   const int stage = step_done ? 1 : completed + 1;
   const CCTK_REAL xsi = CCTK_REAL(step_done ? end : begin);

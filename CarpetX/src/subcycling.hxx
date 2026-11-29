@@ -50,6 +50,9 @@ constexpr int rk_num_stages(const rk_method_t method) {
 // Call this at the beginning of a time step of level `level`, before
 // the first right-hand side is evaluated: Store the state (time level
 // 0) of the grid function groups `groups` for the next finer level.
+// From now on, a SYNC of these groups fills their coarse-fine ghost
+// zones on level `level` from the data stored on the next coarser
+// level.
 void StoreRKOldState(int level, const std::vector<int> &groups,
                      rk_method_t method);
 
@@ -63,9 +66,9 @@ void StoreRKStage(int level, const std::vector<int> &groups,
 
 // Call this after the state of the grid function groups `groups` has
 // been updated on level `level` at the end of Runge-Kutta stage
-// `stage` (counted from 1): The next SYNC of these groups fills their
-// coarse-fine ghost zones from the data stored on the next coarser
-// level, for the state that the update has produced.
+// `stage` (counted from 1): From now on, a SYNC of these groups fills
+// their coarse-fine ghost zones for the state that the update has
+// produced.
 void SetRKStage(int level, const std::vector<int> &groups, rk_method_t method,
                 int stage);
 
